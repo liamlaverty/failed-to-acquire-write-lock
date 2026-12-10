@@ -358,6 +358,21 @@ Below the threshold, no save failed (0 of 54). Above it, every run produced fail
 
 ## 8. Proposed fixes (for discussion)
 
+Each fix below is described in plain English in its own file: the issue, the rationale, the proposed change, the scenario that demonstrates it, the measured effect, whether it is a bug fix or a design change, trade-offs, today's workaround, compatibility, related upstream work, open questions and how to verify it.
+
+| File | Fix |
+|---|---|
+| [CLAUDE-PROPOSED-FIX-1.md](CLAUDE-PROPOSED-FIX-1.md) | Load the branch in bulk when reloading the URL alias cache (route 4) |
+| [CLAUDE-PROPOSED-FIX-2.md](CLAUDE-PROPOSED-FIX-2.md) | Take the tree write lock before the first read in "load, then change" operations (route 3) |
+| [CLAUDE-PROPOSED-FIX-3.md](CLAUDE-PROPOSED-FIX-3.md) | Make `Scope.Dispose` fail safe when a scope is disposed out of order (route 2) |
+| [CLAUDE-PROPOSED-FIX-4.md](CLAUDE-PROPOSED-FIX-4.md) | Make `ContentTypeRebuildMode = Deferred` the default (document type saves) |
+| [CLAUDE-PROPOSED-FIX-5.md](CLAUDE-PROPOSED-FIX-5.md) | Rebuild document URLs at start-up in pages (start-up work) |
+| [CLAUDE-PROPOSED-FIX-6.md](CLAUDE-PROPOSED-FIX-6.md) | Smaller locked pages when Examine rebuilds an index (start-up work) |
+| [CLAUDE-PROPOSED-FIX-7.md](CLAUDE-PROPOSED-FIX-7.md) | Publish large branches in bounded batches (route 1) |
+| [CLAUDE-PROPOSED-FIX-8.md](CLAUDE-PROPOSED-FIX-8.md) | Name the lock holder when a lock times out (all) |
+
+The summary table:
+
 | Route | Change | Measured effect |
 |---|---|---|
 | 2 | `Scope.Dispose` fails safe: release the locks and, for the outermost scope, abort the transaction and dispose the database before throwing | 0/5 leaks; the next save took 5–8 ms |
