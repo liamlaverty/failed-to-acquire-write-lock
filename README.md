@@ -26,13 +26,43 @@ The research all targets Umbraco 17.8.3, with SQL Server 2022.
 
 I'm not looking to reproduce anywhere that's not an LTS version of Umbraco. Umb13 will probably be out of LTS by the time I publish this repo.
 
-I've run it all on relatively beefy laptop running MacOS, which means everything in docker containers is running under Rosetta emulation (which is a big performance hit). Where possible, I've tried to account for this limitation.
+I've run it all on beefy laptop running MacOS. Unfortunately is means everything in docker containers is running under Rosetta emulation (which is a big performance hit). Where possible, I've tried to account for this limitation.
 
 ## Methodology
 
-1. Label and categorise everything in the thread
-1. Review common themes in the thread, and plan a battery of tests to validate
-1. 
+1. Evidence collection: I pulled down the GitHub issue log, and all the associated comments, blog posts, etc surrounding the bug.
+1. Label and categorise everything in the thread: I got a few different LLMs (Claude, GLM, and Gemma) to tag each comment with its umbraco version, db, hosting setup, symptoms etc. 
+1. Review: I then built up some charts of the categorised data, to see if there were common themes, or if the issue was still a problem in 2026.
+1. Hypothesis formation: I looked across all of the themes in the error reports, and turned them into a short list:
+    - long-running locks
+    - background tasks and startup work
+    - abandoned transactions
+    - load balancing
+    - doctype and settings saves
+    - read-to-write upgrades
+    - plugin/extension code
+1. Onboarding, and code history: I pulled down all historic code changes which touch on scopes and transactions up to v17. Also produced a set of onboarding documents with Claude for Umbraco, which focus specifically on transactions and locking features.
+1. Setup a testing harness: Each experiment runs in its own docker container with:
+    - a copy of the repository at v17.8.3
+    - its own SQL Server 2022 instance
+    - no internet access (except a proxy to the anthropic API)
+    - limited tool capabilities (read/write code, run builds, test code, execute playwright)
+    - no access to edit the core Umbraco code
+1. Hypothesis ranking: Dispatched a bunch of agents to read through the hypotheses, and then scan through Umbraco's code & git history to determine if it's a feasible path the the error. Each of these agents produces a hypothesis report. An overseer agent then reviews all of the reports, and ranks them
+1. Hypothesis reproduction: A set of new agents receive one brief each from the ranking list. They're asked to:
+    - Reproduce the error in principle
+    - Reproduce the error with a Playwright runner
+    - Take measurements
+    - Produce a human-readable markdown report
+    - Return the Playwright runner in a bundle with the markdown reports
+1. Produce SQL Evidence: The evidence of "who is the holder" can only really come from the SQL Server's lock views. Producing data from the SQL views helped refute a bunch of hypotheses.
+1. Propose and measure fix candidates: Each agent was asked to produce a little fix in their scratchpad, so that they could compare a before-and-after. This helps prove that the hypothesis' root cause was correct.
+1. Re-prioritise after each agent completes: A bunch of the hypotheses were loseley related to each other, and the laptop this research ran on was only capable of running one battery of tests at a time. After each research item completed, I had a chat with the overseer agent to dismiss or re-prioritise other hypotheses, if they'd been disproven by association.
+1. Review and test scaling assumptions. It felt self-evident that these issues would scale with application size and complexity, but I wanted some data to back this up. Most of the scenarios have a set of scaling parameters, so we can adjust the complexity of the hypothesis under test. This helps demonstrate if the issues are less common in 2026 because Umbraco applications are running on considerably better hardware. It also goes some way to aleviating the limitation that this is all running under Rosetta emulation. Finally, it helps show why this error happens predominantly on big websites in 2026.
+1.  Build out the scenarios: Once all of that work was complete, there's a pretty substantial repository of containers. It felt like a bit of a slop-dump to push all of these into GitHub and say "have at it". The important reproductions were consolidated into the directories at `./scenario-*/*`, which are isolated docker-composable instances, all of which can reproduce the error in some meaningful way.
+1. Calibrate scenarios: This all ran on a laptop. Most Umbraco sites run on large Azure estates, which have access to significantly more compute resources. The scenarios were adjusted to take scaling parameters, so the results can still be reproduced into the future on more performant machines (or if you like, on less performant machines).
+1. Add probes and params: In the GitHub issue, there's a bunch of workarounds like "incrase the write timeout". These are mostly included in config params when the scenarios are launched, so it should be easy to test all of the common workarounds in each scenario
+1. Writeups, fix proposals: Although I've written this overview, I wanted to retain as much of the Claude-generated content in the repository as possible. This way, anyone who is picking up this issue with an AI can quickly digest all of the stuff that was attempted, and proceed with fixes. Markdown documents which were generated by Claude are clearly marked-up as such. I intentionally have not adjusted any Claude-generated content.
 
 
 ## Labelling and categorising
@@ -59,14 +89,13 @@ A waiting writer creates a queue of readers behind it. This presents to some use
 
 **Scaling**
 
-The issue scales linearly with the document-type complexity in the site. So sites with lots of properties on documents types will experience this more frequently. The issue also scales with the number of documents in the save/publish action. It also scales across langauge variants.
+The issue scales linearly with the document-type complexity in the site. So sites with lots of properties on documents types will experience this more frequently. The issue also scales with the number of documents in the save/publish action, so for example, if you save the top-level node on a site with many thousands of pages beneath it, the branch is going to be very large, and it's more likely to hit the 5-second limit:
+
+![a graph showing seconds held by a content lock veruss pages published. The more pages published, the longer the content lock takes](image.png)
 
 **Load balancers can exacerbate the issue**
 
 Using Umbraco's default load balancing setup, when a cache refresh happens on one site, it happens on every site, and all sites queue up to refresh their cache. This takes a lock for each balanced server. So, an idle load balancing site which currently is receiving no requests can block the backoffice application from saving content.
-
-**Umbraco cache refresh events hit the issue frequently**
-
 
 
 **Top-of-tree `Save and Publish` events are especially impacted**
@@ -85,7 +114,11 @@ Home                      ← branch of 556 pages if you start here
 └── Products
 ```
 
+**Publishing in small batches can fix the issue**
 
+A possible fix (though a material design change for Umbraco-HQ) is to reduce the number of content items batched on a write-type action. In the graph below, I had Claude produce a little patch to Umbraco-CMS, which reduced the number of items in the batch. By reducing to 50 or fewer, the issues disappeared entirely.
+
+![A bar chart shows the error happening frequetnly on large batches, and infrequently on small ones](image-1.png)
 
 ## Scenarios 
 
@@ -116,6 +149,11 @@ WRITE_TIMEOUT=20 ./run.sh   # the write-lock timeout, in seconds (Umbraco's defa
 
 See: `./scenario-1-publish-with-descendants/README.md` for a Claude-generated readme on the scenario
 
+See the following Claude-generated proposed fixes:
+
+- [`./CLAUDE-PROPOSED-FIX-7.md`](./CLAUDE-PROPOSED-FIX-7.md): publish large branches in bounded batches
+- [`./CLAUDE-PROPOSED-FIX-8.md`](./CLAUDE-PROPOSED-FIX-8.md): name the lock holder when a lock times out
+
 ### Scenario 2: Abandoned transactions
 
 Editor-A saves a page on a site with a package-style "-ing" notification handler installed, then Editor-B attempts to save a document elsewhere.
@@ -142,6 +180,11 @@ A Playwright runner, which sets up the Umbraco site, installs two users, and cli
 **Claude-generated docs**
 
 See: `./scenario-2-abandoned-transaction/README.md` for a Claude-generated readme on the scenario
+
+See the following Claude-generated proposed fixes:
+
+- [`./CLAUDE-PROPOSED-FIX-3.md`](./CLAUDE-PROPOSED-FIX-3.md): make `Scope.Dispose` fail safe when a scope is disposed out of order
+- [`./CLAUDE-PROPOSED-FIX-8.md`](./CLAUDE-PROPOSED-FIX-8.md): name the lock holder when a lock times out
 
 ### Scenario 3: Sorting Children
 
@@ -175,6 +218,11 @@ SEED_PAGES=6000 ./run.sh    # a bigger folder (use this on fast hardware)
 
 See: `./scenario-3-sort-children/README.md` for a Claude-generated readme on the scenario
 
+See the following Claude-generated proposed fixes:
+
+- [`./CLAUDE-PROPOSED-FIX-1.md`](./CLAUDE-PROPOSED-FIX-1.md): load the branch in bulk when reloading the URL alias cache
+- [`./CLAUDE-PROPOSED-FIX-8.md`](./CLAUDE-PROPOSED-FIX-8.md): name the lock holder when a lock times out
+
 ### Scenario 4: Doctype saving in settings section
 
 Editor-A turns on "Allow vary by culture" for a document type used by many pages, while Editor-B attempts to save a page of a different document type.
@@ -205,6 +253,11 @@ SEED_PAGES=20000 ./run.sh   # more pages of the type (use this on fast hardware)
 
 See: `./scenario-4-document-type-save/README.md` for a Claude-generated readme on the scenario
 
+See the following Claude-generated proposed fixes:
+
+- [`./CLAUDE-PROPOSED-FIX-4.md`](./CLAUDE-PROPOSED-FIX-4.md): make `ContentTypeRebuildMode = Deferred` the default
+- [`./CLAUDE-PROPOSED-FIX-8.md`](./CLAUDE-PROPOSED-FIX-8.md): name the lock holder when a lock times out
+
 ### Scenario 5: Umbraco startup
 
 Two servers share one database. One of them starts up, or restarts after a deployment, while Editor-B attempts to save a document on the other.
@@ -232,6 +285,12 @@ INDEX_BATCH_SIZE=2500 ./run.sh join # the index rebuild with smaller locked page
 **Claude-generated docs**
 
 See: `./scenario-5-start-up/README.md` for a Claude-generated readme on the scenario
+
+See the following Claude-generated proposed fixes:
+
+- [`./CLAUDE-PROPOSED-FIX-5.md`](./CLAUDE-PROPOSED-FIX-5.md): rebuild document URLs at start-up in pages
+- [`./CLAUDE-PROPOSED-FIX-6.md`](./CLAUDE-PROPOSED-FIX-6.md): smaller locked pages when Examine rebuilds an index
+- [`./CLAUDE-PROPOSED-FIX-8.md`](./CLAUDE-PROPOSED-FIX-8.md): name the lock holder when a lock times out
 
 
 

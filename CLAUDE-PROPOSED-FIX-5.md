@@ -65,7 +65,7 @@ No public API change. The rebuild runs at the same moment, and produces the same
 
 - The problem is measured. The fix is not.
 - That the upgrade migrations reset the key comes from the code. It hasn't been demonstrated.
-- A related start-up rebuild of the published cache (`cmsContentNu`, when the serializer changes) holds the read lock in one transaction over every document: 24–54 s at 21,045 documents. Its lock is deliberate (it prevents a deadlock with publishes), so paging it needs more care. It isn't part of this proposal.
+- A related start-up rebuild of the published cache (`cmsContentNu`, when the serializer changes) holds the read lock in one transaction over every document: 24–54 s at 21,045 documents. On `v17/dev` its lock is deliberate: `adbebfde1a3`, which isn't in 17.8.3, added it to prevent a deadlock with publishes. On 17.8.3 it takes no lock, and can deadlock publishes instead. Paging it needs more care. It isn't part of this proposal.
 
 ## How to verify
 

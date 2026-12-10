@@ -54,7 +54,7 @@ Two options, which can be combined:
 ## Workaround available today
 
 - Set `Umbraco:CMS:Indexing:BatchSize` lower, for example to 2,500.
-- `Umbraco:CMS:Indexing:LoadOnlyPropertiesForIncludedFields` (opt-in, `52f9b3035bd`) also reduces the work per page.
+- On releases that include `52f9b3035bd` (after 17.8.3; it is not in 17.8.3), the opt-in `Umbraco:CMS:Indexing:LoadOnlyPropertiesForIncludedFields` also reduces the work per page.
 - Keep `umbraco/Data/TEMP` between deployments where possible, so that restarts don't find empty indexes.
 
 ## Compatibility
@@ -66,7 +66,7 @@ Both are safe within a major version.
 
 ## Related upstream work
 
-`52f9b3035bd` added the opt-in `Indexing:LoadOnlyPropertiesForIncludedFields`.
+`52f9b3035bd` ([#24264](https://github.com/umbraco/Umbraco-CMS/pull/24264)) added the opt-in `Indexing:LoadOnlyPropertiesForIncludedFields`. It is on `v17/dev`, not in 17.8.3.
 
 ## Confidence and open questions
 

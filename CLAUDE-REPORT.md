@@ -146,6 +146,10 @@ The code locations are at `umbraco/Umbraco-CMS` `v17/dev` @ `19d304a31e5` (17.10
   - The resulting alias cache was **identical** on every page.
   - Loading in pages, each in its own short transaction, would bound the hold whatever the branch's size. The reload is cache-only, so it needs no consistent snapshot across pages.
 - **History.** The cache-only reload path was introduced in `b87d519bf28` (#22890, May 2026). It is in 17.8.3.
+- **The open pull request [#24987](https://github.com/umbraco/Umbraco-CMS/pull/24987)** moves the URL **segment** writes into the content transaction, so they commit with the publish. We emulated its placement in an integration test.
+  - It adds 2 statements and about **1 ms per page** to a branch publish's write lock: the 5 s crossing at 8 properties moves from about 280 to about 268 pages, within the run-to-run spread. A single save goes from a 7 ms to a 9 ms median.
+  - The URL rows now commit with the publish, where today they are written 0.3–1.8 s after it.
+  - It does **not** change this alias reload, which remains the larger read-lock holder after a branch publish. Proposed fix 1 addresses it separately.
 
 ### 3.5 Behaviours that amplify all four
 
@@ -156,6 +160,11 @@ The code locations are at `umbraco/Umbraco-CMS` `v17/dev` @ `19d304a31e5` (17.10
 
 ### 3.6 Checked, and not a strong cause on v17
 
+- **Thread-pool starvation, in one process (on `v17/dev`).** [#24292](https://github.com/umbraco/Umbraco-CMS/pull/24292) (`3eacd132e68`) describes a cause where many simultaneous saves use up the thread pool, so short lock holds stretch past 5 s. It admits one save at a time per process, and removes the thread-pool hops under the lock.
+  - On `v17/dev`, which has that change, 64 simultaneous saves on 2 CPUs with a minimal thread pool failed **0 times** (0/10 bursts, about 7,100 saves), whether they went through the new admission gate or around it. The write-lock hold stayed at a 6–8 ms median.
+  - A starved pool queued 55–107 work items, but that kept requests waiting **before** they reached the lock. Only 7–9 sessions waited on -333 at once.
+  - Raising the minimum thread count, the workaround suggested for older versions, didn't change the failure rate here. It let all 64 saves wait on the lock at once, and median latency rose to 0.7–1.3 s.
+  - **Not tested:** 17.8.3, which doesn't have the change, and a site with a distributed (L2) cache. This finding says nothing about either.
 - **Data type saves take no lock on v17**, whatever is changed: configuration, the property editor, the value storage type, or a block list's allowed blocks. Their transaction writes three rows, and the refreshers after it clear in-memory caches only. At 1,000 and 4,000 pages, 0 of 30 concurrent saves waited. On v13, the data type cache refresher took the ContentTree read lock while NuCache rebuilt its content types (`PublishedSnapshotService.cs:261`–`:283` at `release-13.5.0`), which is the likely source of the thread's data type reports.
 - **Version clean-up** (`ContentVersionService`) is **off by default in v17** (`ContentVersionCleanupPolicy.EnableCleanup = false`). When enabled, it deletes in groups of up to 2,000 versions, each in its own transaction with the ContentTree write lock. At 8 properties per version, one group held the lock for 0.5–0.65 s (about 16,000 property rows), and a concurrent save waited under 1 s (0/10 failures). The span grows with property rows per group: see section 6.2. Selecting the versions to delete takes no lock on -333.
 
@@ -271,6 +280,18 @@ The same image and runner with the handler off and no publish, sort or document 
 - **Tests.** Integration tests ran on SQL Server, not SQLite (the SQLite locking mechanism is different), with production-like caches enabled. Concurrent actors ran on separate threads with execution-context flow suppressed, so the tests didn't create the scope-sharing bug by accident.
 - **Evidence.** It came from SQL Server's dynamic management views (blocking session, its status, the age of its transaction, and its lock mode on the -333 key), plus Umbraco's own logs.
 - **Data.** All test content was generated deterministically (Bogus, seeded per node) through Umbraco's own services. Derived data (published cache rows, URLs) was rebuilt with Umbraco's rebuild services.
+- **Test databases.** Besides data generated inside each test, two seeded SQL Server databases were built once and restored per test:
+  - one of 1,000 pages;
+  - one of 20,000 pages (21,045 documents, 52,090 versions, about 400,000 property rows, with version history dated back).
+
+  These were used for start-up, upgrade and clean-up measurements.
+- **Browser scenarios.** Each scenario starts a default site from the published 17.8.3 packages, from a clean database on every run.
+  - Playwright drives separate back-office users, each with its own demo account: a second sign-in by the same user ends the first back-office session.
+  - `run.sh` samples the lock views about once a second. A verdict counts as "reproduced" only if a save failed with -333 **and** the lock evidence named the expected holder.
+  - Each has a control mode.
+- **Readers.** In scenarios 1, 3 and 4, a third back-office session reads the content tree and an uncached page once a second, and anonymous Delivery API requests run every 250 ms. That measures who else stalls during a hold.
+- **Two servers.** Scenarios 3 and 5 can start a second site container on the same database, with Umbraco's default load-balancing set-up (elected roles, cache instructions in the database). Both containers share one host, so this shows the mechanism, not production capacity.
+- **Re-checking.** Every finding was checked against the source before it was used. Where a later run contradicted an earlier conclusion, the conclusion was corrected: for example, the attribution of a post-publish read lock, and a suspected start-up confound.
 - **Host.** An Apple-silicon Mac. SQL Server's container image is x86, so it **runs under Rosetta emulation**. Absolute timings are therefore slower than native, and noisier. Verdicts rest on blocking evidence (who waits on whom, and for how long relative to the 5 s timeout), and on statement and row counts where the scaling study needs hardware-independent numbers.
 
 ## 6. Scaling: is it size-driven?
@@ -348,13 +369,22 @@ Below the threshold, no save failed (0 of 54). Above it, every run produced fail
   - `Scope.Dispose` has the same order: it throws at `:447`, before `ClearLocks` (`:451`) and `DisposeLastScope()` (`:478`);
   - `ContentEditingServiceBase` loads and then trashes, moves or copies in one scope, as on `v17/dev` (`:337`–`:378`, `:399`–`:438`, `:456`–`:472`);
   - `DocumentUrlAliasService.UpdateAliasCacheWithDescendantsAsync` (`:388`) has the same single scope around one `GetById` per page (`:417`), called from `ContentCacheRefresher` for `RefreshBranch`;
-  - "Sort children → Sort by field" uses the same bulk `ContentService.SortChildren`, which raises `RefreshBranch`.
+  - "Sort children → Sort by field" uses the same bulk `ContentService.SortChildren`, which raises `RefreshBranch`;
+  - a document type save takes `WriteLock(WriteLockIds)` in `ContentTypeServiceBase{TRepository,TItem}.InternalSaveAsync` (`:853`, lock at `:871`). The published-cache rebuild runs in the same transaction unless the mode is `Deferred` (`CacheRefreshingNotificationHandler.cs:126`–`:133`), and the default is `Immediate` (`CacheSettings.cs:40`);
+  - `DocumentUrlService.InitAsync` (`:290`) opens the outer scope at `:299`, and the start-up URL rebuild takes `ReadLock(ContentTree)` in a child scope (`:363`–`:364`);
+  - the Examine content populator pages with `GetPagedDescendants` (`ContentIndexPopulator.cs:171`, `:190`; `ContentService.cs:966`), at `IndexingSettings.BatchSize` = 10,000 (`IndexingSettings.cs:12`);
+  - not in 17.8.3: `52f9b3035bd`, `adbebfde1a3`, `3eacd132e68` and `326cc3ce500` (below).
 - **Related upstream commits:**
   - `30a57dd5f55`: "Content Publishing: Fix deadlocks by acquiring WriteLock at outer scope" (#21105);
   - `89bfe9dda37`: "Scoping: Isolate the ambient scope stacks across execution context flows" (#23492);
   - `7933df2`: "Scoping: Correct WriteLock/ReadLock return behaviour when TimeSpan is passed in" (#23777);
   - `b87d519bf28`: "Cache: Only write to url table on a single server in load balanced environments to remove lock contention" (#22890), which introduced the cache-only alias reload of route 4;
-  - `326cc3ce500` (#24317): the same read-then-write deadlock, fixed for member updates on `v17/dev` (not in 17.8.3).
+  - `326cc3ce500` (#24317): the same read-then-write deadlock, fixed for member updates on `v17/dev` (not in 17.8.3);
+  - `518adf51b03`: "Cache: Add deferred content type rebuild mode with de-duplication" (#22194), which added `ContentTypeRebuildMode.Deferred` (in 17.8.3);
+  - `734b3cce2ca`: "Determine urls at save and publish time" (#17033), the origin of the start-up URL rebuild (in 17.8.3);
+  - `52f9b3035bd`: "Examine Indexing: Load only the properties an index includes when rebuilding content indexes" (#24264), an opt-in setting (not in 17.8.3);
+  - `adbebfde1a3`: "HybridCache: Rebuilding the database cache deadlocks with publishing on SQL Server" (#24551), which added the read lock to the `cmsContentNu` rebuild (not in 17.8.3);
+  - `3eacd132e68`: "Load balancing: Admit one request per process into the content write path and remove the thread-pool hops under the ContentTree lock" (#24292) (not in 17.8.3).
 
 ## 8. Proposed fixes (for discussion)
 
