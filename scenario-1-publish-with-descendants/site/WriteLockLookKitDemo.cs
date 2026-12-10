@@ -8,9 +8,11 @@
 //   WriteLockLookKit__DemoDrafts=on     With seeding, after the initial publish, save one draft edit on every page, as a
 //                                       site with a batch of pending changes would have, so that "publish with
 //                                       descendants" has real work to do.
-//   WriteLockLookKit__EditorBEmail / __EditorBPassword
-//                                       With seeding, also create a second back-office user (Editors group), so that two
-//                                       editors can work at once without ending each other's sessions.
+//   WriteLockLookKit__DemoOtherPages=M  With seeding, M further published pages in "WriteLockLookKit Other Site", so that
+//                                       readers have pages outside the published branch. Default 200.
+//   WriteLockLookKit__EditorBEmail / __EditorBPassword, WriteLockLookKit__ReaderCEmail / __ReaderCPassword
+//                                       With seeding, also create back-office users (Editors group) for editor B and reader C.
+//                                       Each session needs its own user: a second sign-in by the same user ends the first.
 using Bogus;
 using Umbraco.Cms.Core;
 using Umbraco.Cms.Core.Composing;
@@ -70,14 +72,15 @@ public sealed class WriteLockLookKitDemoSeeder : INotificationAsyncHandler<Umbra
         var started = DateTime.UtcNow;
         Seed(pages);
 
-        await CreateEditorBAsync();
+        await CreateUserAsync("EditorB", "Editor B");
+        await CreateUserAsync("ReaderC", "Reader C");
         _logger.LogWarning("WriteLockLookKit: seeded {Pages} pages in {Seconds:F0} s", pages, (DateTime.UtcNow - started).TotalSeconds);
     }
 
-    private async Task CreateEditorBAsync()
+    private async Task CreateUserAsync(string key, string name)
     {
-        var email = _config["WriteLockLookKit:EditorBEmail"];
-        var password = _config["WriteLockLookKit:EditorBPassword"];
+        var email = _config[$"WriteLockLookKit:{key}Email"];
+        var password = _config[$"WriteLockLookKit:{key}Password"];
         if (string.IsNullOrEmpty(email) || string.IsNullOrEmpty(password))
         {
             return;
@@ -85,16 +88,16 @@ public sealed class WriteLockLookKitDemoSeeder : INotificationAsyncHandler<Umbra
 
         var created = await _userService.CreateAsync(
             Constants.Security.SuperUserKey,
-            new UserCreateModel { Email = email, UserName = email, Name = "Editor B", UserGroupKeys = new HashSet<Guid> { Constants.Security.EditorGroupKey } },
+            new UserCreateModel { Email = email, UserName = email, Name = name, UserGroupKeys = new HashSet<Guid> { Constants.Security.EditorGroupKey } },
             approveUser: true);
         if (!created.Success || created.Result.CreatedUser is null)
         {
-            _logger.LogError("WriteLockLookKit: could not create editor B ({Status})", created.Status);
+            _logger.LogError("WriteLockLookKit: could not create {Name} ({Status})", name, created.Status);
             return;
         }
 
         var changed = await _userService.ChangePasswordAsync(Constants.Security.SuperUserKey, new ChangeUserPasswordModel { UserKey = created.Result.CreatedUser.Key, NewPassword = password });
-        _logger.LogWarning("WriteLockLookKit: editor B created (password set: {Success})", changed.Success);
+        _logger.LogWarning("WriteLockLookKit: {Name} created (password set: {Success})", name, changed.Success);
     }
 
     private void Seed(int pages)
@@ -122,6 +125,28 @@ public sealed class WriteLockLookKitDemoSeeder : INotificationAsyncHandler<Umbra
                 otherPage.ParentId = other.Id;
                 _contentService.Save(otherPage);
                 _contentService.Save(site);
+            }
+
+            scope.Complete();
+        }
+
+        // Pages in the other site, outside the published branch (the readers' "outside the branch" pages).
+        var otherPages = int.TryParse(_config["WriteLockLookKit:DemoOtherPages"], out var op) ? op : 200;
+        using (ICoreScope scope = _scopeProvider.CreateCoreScope())
+        {
+            using (scope.Notifications.Suppress())
+            {
+                var list = new List<IContent>();
+                for (var i = 0; i < otherPages; i++)
+                {
+                    var faker = new Faker { Random = new Randomizer(14195 * 100_003 + 9_000_000 + i) };
+                    var c = new Content($"{faker.Lorem.Sentence(3).TrimEnd('.')} other {i:D5}", other.Id, page);
+                    c.SetValue("summary", faker.Lorem.Paragraph(3));
+                    c.SetValue("body", $"<p>{string.Join("</p><p>", faker.Lorem.Paragraphs(faker.Random.Int(3, 8), "|").Split('|'))}</p>");
+                    list.Add(c);
+                }
+
+                _contentService.Save(list);
             }
 
             scope.Complete();

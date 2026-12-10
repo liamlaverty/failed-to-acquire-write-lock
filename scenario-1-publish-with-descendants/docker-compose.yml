@@ -16,6 +16,7 @@ services:
   site:
     build: ./site
     image: writelocklookkit-site-scenario-1:17.8.3
+    hostname: site1
     depends_on: [sql]
     environment:
       ConnectionStrings__umbracoDbDSN: "Server=sql,1433;Database=WriteLockLookKitDemo;User Id=sa;Password=${SA_PASSWORD};TrustServerCertificate=True;Encrypt=False"
@@ -25,10 +26,16 @@ services:
       Umbraco__CMS__Unattended__UnattendedUserEmail: ${ADMIN_EMAIL}
       Umbraco__CMS__Unattended__UnattendedUserPassword: ${ADMIN_PASSWORD}
       Umbraco__CMS__Global__UseHttps: "false"
+      # The write-lock timeout (default 00:00:05); run.sh sets it from WRITE_TIMEOUT.
+      Umbraco__CMS__Global__DistributedLockingWriteLockDefaultTimeout: ${WRITE_LOCK_TIMEOUT:-00:00:05}
+      # The Delivery API, for the public-read probe.
+      Umbraco__CMS__DeliveryApi__Enabled: "true"
       WriteLockLookKit__DemoSeedPages: ${SEED_PAGES:-600}
       WriteLockLookKit__DemoDrafts: "on"
       WriteLockLookKit__EditorBEmail: ${EDITOR_B_EMAIL}
       WriteLockLookKit__EditorBPassword: ${EDITOR_B_PASSWORD}
+      WriteLockLookKit__ReaderCEmail: ${READER_C_EMAIL}
+      WriteLockLookKit__ReaderCPassword: ${READER_C_PASSWORD}
     networks: [demo]
 
   runner:
@@ -41,6 +48,8 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       EDITOR_B_EMAIL: ${EDITOR_B_EMAIL}
       EDITOR_B_PASSWORD: ${EDITOR_B_PASSWORD}
+      READER_C_EMAIL: ${READER_C_EMAIL}
+      READER_C_PASSWORD: ${READER_C_PASSWORD}
       OUT: /out
     volumes:
       - ${RESULTS_DIR:-./results/latest}:/out

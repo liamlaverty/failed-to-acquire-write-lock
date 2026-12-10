@@ -21,7 +21,7 @@ Other actions refresh a whole branch in the same way:
 - unpublish;
 - moving, copying, trashing or restoring a page with children.
 
-On a load-balanced site, **every server** runs the same reload when it processes the cache instruction. So a server where nobody did anything can block saves for everyone. This demo runs a single server.
+On a load-balanced site, **every server** runs the same reload when it processes the cache instruction. So a server where nobody did anything can block saves for everyone. `INSTANCES=2 ./run.sh` shows this with a second server (see "Parameters").
 
 "Sort individually" (dragging items in the sort dialog) takes a different code path, and doesn't run this reload.
 
@@ -44,7 +44,7 @@ Each run starts from a clean database and writes `results/<timestamp>-<mode>/rep
 
 The verdict counts as reproduced only when a save failed with the -333 message **and** the DMVs saw a session holding the read lock (S) with saves waiting behind it.
 
-Set `KEEP=1` to leave the containers running. The accounts (`demo-look-kit-write-lock-editor-a@…`, `…-editor-b@…`) and the password (`DEMO_ONLY_Password_1!`) are fixed in `run.sh` and are **for this local demonstration only. Never reuse them, or this pattern, anywhere else.** The three containers share an internal Docker network and need no internet access at run time.
+Set `KEEP=1` to leave the containers running. The accounts (`demo-look-kit-write-lock-editor-a@…`, `…-editor-b@…`, `…-reader-c@…`) and the password (`DEMO_ONLY_Password_1!`) are fixed in `run.sh` and are **for this local demonstration only. Never reuse them, or this pattern, anywhere else.** The containers share an internal Docker network and need no internet access at run time.
 
 **Folder size and hardware.** The failure needs the reload to hold the read lock for more than 5 seconds.
 - **On an Apple-silicon Mac**, where SQL Server's x86 image runs under Rosetta emulation, 3,000 pages with 32 properties is enough.
@@ -57,6 +57,35 @@ Set `KEEP=1` to leave the containers running. The accounts (`demo-look-kit-write
   - The DMVs show A's session holding **S** on -333, mostly `sleeping` between queries, with B's session waiting for X.
   - After the sort, B's save returns HTTP 200.
 - `./run.sh control`: **CONTROL OK**. Editor B's save returns HTTP 200.
+
+## Parameters
+
+```bash
+INSTANCES=2 ./run.sh       # a second server on the same database
+WRITE_TIMEOUT=20 ./run.sh  # the write-lock timeout, in seconds (Umbraco's default is 5)
+```
+
+Every issue run also measures **readers** while the sort runs:
+- a third back-office session, reader C (its own demo user, `demo-look-kit-write-lock-reader-c@…`), reads the content tree and an uncached page once a second;
+- anonymous public requests read pages through the Delivery API every 250 ms: one warm page, and pages never requested before, inside and outside the sorted folder.
+
+The report shows each reader's latency before, during and after the sort.
+
+### A second server (`INSTANCES=2`)
+
+`site2` runs the same image on the same database, with Umbraco's default load-balancing set-up (elected roles, cache instructions in the database). Editor A sorts on site 1. Editor B starts saving on site 1 only **after A's sort request has returned**, so site 1 has finished its own reload.
+
+Measured: B's 9th and 10th saves failed with `Failed to acquire write lock for id: -333.` after 5.7 and 5.5 s. In the DMVs, the session holding **S** on -333 belonged to **`host=site2`**, the server where nobody did anything. It was reloading the alias cache after processing the sort's cache instruction. B's 15 other saves took about 0.4 s.
+
+### The write timeout (`WRITE_TIMEOUT=20` and `60`)
+
+| Write timeout | B's saves during the sort | Back-office reads during the sort (p50 / max) | Public reads (p50 / max) |
+|---|---|---|---|
+| 5 s (default) | 1 of 13 failed with -333 | 21 ms / 4.5 s | 2 ms / 20 ms |
+| 20 s | 0 of 13 failed; the slowest took 8.9 s | 43 ms / 8.6 s | 2 ms / 1.6 s |
+| 60 s | 0 of 13 failed; the slowest took 8.9 s | 24 ms / 7.8 s | 2 ms / 0.9 s |
+
+A longer timeout turns the failure into a wait of the same length as the hold. Back-office reads wait **longer**, because a new read request queues behind the waiting save (SQL Server grants lock requests in order), and the save now waits longer. Public reads take no content lock, and stay at a 2 ms median. Their occasional pauses of up to 1.6 s also affected the warm page, so they are not lock waits.
 
 ## The fix, in short
 

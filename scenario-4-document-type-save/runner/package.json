@@ -1,0 +1,8 @@
+{
+  "name": "writelocklookkit-runner-scenario-4",
+  "private": true,
+  "description": "Playwright runner for scenario 4 (document type save)",
+  "dependencies": {
+    "playwright": "1.64.1"
+  }
+}

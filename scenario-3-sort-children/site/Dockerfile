@@ -1,4 +1,5 @@
-# A default Umbraco site from the published packages, plus WriteLockLookKitDemo.cs (everything off unless enabled).
+# A default Umbraco site from the published packages, plus WriteLockLookKitDemo.cs (everything off unless enabled),
+# with the Delivery API registered in Program.cs (.AddDeliveryApi()) for the public-read probe.
 # The connection string and the unattended-install settings are passed at run time (docker-compose.yml).
 FROM debian:bookworm-slim
 ARG UMBRACO_VERSION=17.8.3
@@ -19,6 +20,7 @@ RUN dotnet new install "Umbraco.Templates::${UMBRACO_VERSION}" \
       --development-mode BackofficeDevelopment --models-mode InMemoryAuto --telemetry-level Minimal \
  && cd /home/site/Demo \
  && cp /home/site/extra/WriteLockLookKitDemo.cs ./WriteLockLookKitDemo.cs \
+ && sed -i 's/\.AddWebsite()/.AddWebsite()\n    .AddDeliveryApi()/' Program.cs && grep -q 'AddDeliveryApi()' Program.cs \
  && dotnet add package Bogus --version "${BOGUS_VERSION}" \
  && (grep -q 'Umbraco.Cms.DevelopmentMode.Backoffice' Demo.csproj || dotnet add package Umbraco.Cms.DevelopmentMode.Backoffice --version "${UMBRACO_VERSION}") \
  && dotnet publish -c Release -o /home/site/app \

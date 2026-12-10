@@ -1,7 +1,21 @@
 # Scenario 3: "Sort children" of a large folder holds the content read lock while the alias cache reloads (no custom runtime code).
-# Use ./run.sh (it creates .env with random passwords, starts the services and drives the runner).
-# All three services share an internal network: nothing here needs, or has, a route to the internet at run time.
+# Use ./run.sh (it sets the demo-only passwords, starts the services and drives the runner).
+# All services share an internal network: nothing here needs, or has, a route to the internet at run time.
+# site2 (profile "lb") is a second server on the same database, started by INSTANCES=2 ./run.sh.
 name: writelocklookkit-scenario-3
+
+x-site-env: &site-env
+  ConnectionStrings__umbracoDbDSN: "Server=sql,1433;Database=WriteLockLookKitDemo;User Id=sa;Password=${SA_PASSWORD};TrustServerCertificate=True;Encrypt=False"
+  ConnectionStrings__umbracoDbDSN_ProviderName: Microsoft.Data.SqlClient
+  Umbraco__CMS__Unattended__InstallUnattended: "true"
+  Umbraco__CMS__Unattended__UnattendedUserName: Editor A
+  Umbraco__CMS__Unattended__UnattendedUserEmail: ${ADMIN_EMAIL}
+  Umbraco__CMS__Unattended__UnattendedUserPassword: ${ADMIN_PASSWORD}
+  Umbraco__CMS__Global__UseHttps: "false"
+  # The write-lock timeout (default 00:00:05); run.sh sets it from WRITE_TIMEOUT.
+  Umbraco__CMS__Global__DistributedLockingWriteLockDefaultTimeout: ${WRITE_LOCK_TIMEOUT:-00:00:05}
+  # The Delivery API, for the public-read probe.
+  Umbraco__CMS__DeliveryApi__Enabled: "true"
 
 services:
   sql:
@@ -16,19 +30,25 @@ services:
   site:
     build: ./site
     image: writelocklookkit-site-scenario-3:17.8.3
+    hostname: site1
     depends_on: [sql]
     environment:
-      ConnectionStrings__umbracoDbDSN: "Server=sql,1433;Database=WriteLockLookKitDemo;User Id=sa;Password=${SA_PASSWORD};TrustServerCertificate=True;Encrypt=False"
-      ConnectionStrings__umbracoDbDSN_ProviderName: Microsoft.Data.SqlClient
-      Umbraco__CMS__Unattended__InstallUnattended: "true"
-      Umbraco__CMS__Unattended__UnattendedUserName: Editor A
-      Umbraco__CMS__Unattended__UnattendedUserEmail: ${ADMIN_EMAIL}
-      Umbraco__CMS__Unattended__UnattendedUserPassword: ${ADMIN_PASSWORD}
-      Umbraco__CMS__Global__UseHttps: "false"
+      <<: *site-env
       WriteLockLookKit__DemoSeedPages: ${SEED_PAGES:-3000}
       WriteLockLookKit__DemoProperties: ${DEMO_PROPERTIES:-32}
       WriteLockLookKit__EditorBEmail: ${EDITOR_B_EMAIL}
       WriteLockLookKit__EditorBPassword: ${EDITOR_B_PASSWORD}
+      WriteLockLookKit__ReaderCEmail: ${READER_C_EMAIL}
+      WriteLockLookKit__ReaderCPassword: ${READER_C_PASSWORD}
+    networks: [demo]
+
+  site2:
+    image: writelocklookkit-site-scenario-3:17.8.3
+    hostname: site2
+    profiles: [lb]
+    depends_on: [sql]
+    environment:
+      <<: *site-env
     networks: [demo]
 
   runner:
@@ -41,6 +61,9 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       EDITOR_B_EMAIL: ${EDITOR_B_EMAIL}
       EDITOR_B_PASSWORD: ${EDITOR_B_PASSWORD}
+      READER_C_EMAIL: ${READER_C_EMAIL}
+      READER_C_PASSWORD: ${READER_C_PASSWORD}
+      SAVE_AFTER_S: ${SAVE_AFTER_S:-45}
       OUT: /out
     volumes:
       - ${RESULTS_DIR:-./results/latest}:/out

@@ -13,6 +13,10 @@
 | 3 | **Read-to-write upgrade deadlocks.** Several routine actions take the ContentTree (or media) read lock and later upgrade it to write, in one transaction: unpublish, publish with descendants, and **trash, delete, move and copy** through the editing services. Two of them running together deadlock. Anything that stalls between the read and the write turns the deadlock into the -333 timeout. | Bug (the same shape was fixed for `PublishAsync` in `30a57dd5f55`) | 10/10 to 20/20 under a barrier; with natural timing, 39/200 for two unpublishes and 10/10 for two trashes or two moves (only when the item is not in the repository cache); bystander saves hit -333 in 3/10 runs, and an upgrader stalled between its read and its write makes the other one fail with -333 10/10 |
 | 4 | **A long-running holder of the ContentTree *read* lock.** After any change that refreshes a whole branch (sorting a folder's children, publishing with descendants, unpublishing, moving), the URL alias cache is reloaded by loading **every page of the branch one at a time inside one transaction** that holds the read lock. Saves wait behind it. On a load-balanced site, **every server** runs it. | Design (a cache-only reload in one transaction, growing with the branch) | 10/10 at 2,000 pages × 32 properties in an integration test, with the reload alone; reproduced in a browser against a stock 17.8.3 site by sorting a 3,000-page folder |
 
+Routes 1 and 4 are two examples of a general shape: **one transaction holds the ContentTree lock while it works through content whose size depends on the site**. Two more holders of that shape reproduce the error in a browser (section 3.7):
+- saving a **document type** used by many pages (write lock);
+- a server's **start-up after a deployment** that changes its URL segment providers (read lock, blocking editors on the other servers).
+
 Two behaviours make all four worse. **New readers queue behind a waiting writer**, so the content tree stalls along with saves. And the stack trace points at whatever first touched the database, **not at the holder**.
 
 The symptoms reported in the issue map onto these routes:
@@ -23,8 +27,10 @@ The symptoms reported in the issue map onto these routes:
 | "A sleeping session blocks everything, and `KILL` fixes it at once"; "it comes and goes" | 2 (a healthy long holder in routes 1, 3 and 4 also looks `sleeping`, but clears on its own: section 3.5) |
 | "Intermittent, sometimes it takes three attempts" | 1, 3 and 4 |
 | Errors in bursts after someone sorts, moves, publishes or unpublishes a large folder, even on a server where nobody did anything | 4 |
+| Errors while someone saves a document type | 3.7 (document type saves) |
+| Errors after a deployment, or at start-up on big sites | 3.7 (start-up work) |
 
-A **Playwright runner against a default installation** (the published 17.8.3 packages, SQL Server 2022) shows routes 1, 2 and 4 through the back office, with controls (section 4).
+A **Playwright runner against a default installation** (the published 17.8.3 packages, SQL Server 2022) shows routes 1, 2 and 4, and both holders of section 3.7, through the back office, with controls (section 4).
 
 ## 2. Background: how the lock works (v17)
 
@@ -146,10 +152,34 @@ The code locations are at `umbraco/Umbraco-CMS` `v17/dev` @ `19d304a31e5` (17.10
 - **Readers queue behind a waiting writer (10/10).** While one transaction holds S and a save waits for X, SQL Server queues **new** S requests behind the waiting X. So one long holder plus one waiting save stalls every content read: the content tree stops loading. Reads don't fail, because of the 60 s read timeout.
 - **"Sleeping" isn't proof of an abandoned transaction.** A healthy holder between its own round trips shows as `sleeping` with an open transaction in most samples. An abandoned one shows a transaction age that keeps growing **while its last statement never changes**, and it outlives the work that opened it.
 - **Misleading stack traces.** Locks are taken lazily, so the trace shows whatever touched the database first inside the failing save, not the holder.
+- **A longer write timeout trades failures for stalls.** With `DistributedLockingWriteLockDefaultTimeout` at 20 s or 60 s, the saves of scenarios 1 and 3 no longer failed; they waited 9–13 s instead. Back-office reads stalled longer, though: 8–11 s, against 4.5–9 s at 5 s, because they queue behind a writer that now waits longer. Public reads (the Delivery API) take no content lock and stayed at a 2–3 ms median throughout.
 
 ### 3.6 Checked, and not a strong cause on v17
 
+- **Data type saves take no lock on v17**, whatever is changed: configuration, the property editor, the value storage type, or a block list's allowed blocks. Their transaction writes three rows, and the refreshers after it clear in-memory caches only. At 1,000 and 4,000 pages, 0 of 30 concurrent saves waited. On v13, the data type cache refresher took the ContentTree read lock while NuCache rebuilt its content types (`PublishedSnapshotService.cs:261`–`:283` at `release-13.5.0`), which is the likely source of the thread's data type reports.
 - **Version clean-up** (`ContentVersionService`) is **off by default in v17** (`ContentVersionCleanupPolicy.EnableCleanup = false`). When enabled, it deletes in groups of up to 2,000 versions, each in its own transaction with the ContentTree write lock. At 8 properties per version, one group held the lock for 0.5–0.65 s (about 16,000 property rows), and a concurrent save waited under 1 s (0/10 failures). The span grows with property rows per group: see section 6.2. Selecting the versions to delete takes no lock on -333.
+
+### 3.7 Two more long holders: document type saves and start-up work
+
+**Document type saves (write lock).** `ContentTypeServiceBase.InternalSaveAsync` takes `WriteLock(ContentTree, ContentTypes)` (`ContentTypeServiceBase{TRepository,TItem}.cs:993`, `ContentTypeLocks.cs:29`). In the same transaction it does two things:
+- it moves every page's data when a variation changes (`ContentTypeRepositoryBase`);
+- with the default `ContentTypeRebuildMode = Immediate`, it rebuilds the published-cache rows of every page of the type (`CacheRefreshingNotificationHandler` → `DocumentCacheService.Rebuild`).
+
+Which edits rebuild: renaming the type's or a property's alias, changing a variation, or removing a composition. Adding or removing a property doesn't. A composition multiplies the work by every page of every type that uses it.
+- **Measured:** about 0.8 ms per page for a property rename, 1.35 ms for a type-and-property variation change, and 0.6 ms for the type's variation alone. In the browser, turning on "vary by culture" for a type with 12,000 pages held X for **7.8 s**, and a save of a page of **another** type failed with -333. At 6,000 pages the hold was 3.5 s, and nothing failed.
+- **Mitigation, already shipped:** `Umbraco:CMS:Cache:ContentTypeRebuildMode = Deferred` moves the rebuild after the commit. The same edit then held X for **0.4 s**, and 0 of 20 saves failed.
+
+**Start-up work (read lock).** Several initialisers and background jobs take the ContentTree read lock for a time that grows with the site:
+- **URL rebuild at start-up.** `DocumentUrlService.InitAsync` compares the stored list of URL segment providers (`UmbracoUrlGeneration`) with the current one. When they differ, it loads every document under S, held until the initialisation ends (`DocumentUrlService.cs:300`–`:340`, `:365`). This happens after a deployment that adds or removes a provider. It also follows the `V_15_0_0` and `V_17_3_0` upgrade migrations, which reset the stored value; that part is from the code only. Subscribers skip it.
+  - In the browser, with 20,000 pages and two servers, redeploying site 1 with one extra (inert) provider held S for **6.2–6.7 s**, and an editor's save on **site 2** failed in both runs. The same redeployment with no provider change caused no rebuild, and nothing failed.
+  - In integration tests at 21,045 documents the hold was 7–26 s, and 10/10 runs failed a save.
+- **Examine index population.** After a cold boot (a new server, a pruned or missing last-synced instruction, or more than `MaxProcessingInstructionCount` = 1,000 pending instructions), or whenever an index is empty, every index is rebuilt in the background about a minute after start. It reads pages of `Umbraco:CMS:Indexing:BatchSize` (10,000) documents, each page under S (`ContentIndexPopulator.cs:282`/`:313` → `ContentService.cs:979`).
+  - A quiet server held each page for 2.4–3.6 s, and nothing failed in the browser. A busy one held it for 5–18 s, and 5 of 10 integration runs failed a save.
+  - `BatchSize = 2,500` held about 1 s per page, and no save failed.
+- **`cmsContentNu` rebuild at start-up**, when the serializer changes: one transaction over every document, 24–54 s at 21,045 documents, 10/10. This is in integration tests only. At 17.8.3 this rebuild took no lock; it deadlocked publishes instead (`adbebfde1a3` added the lock).
+- **A server catching up** on cache instructions runs the route 4 reload for each `RefreshBranch`. For a 4,209-page site that took 13–46 s, and 10/10 runs failed a save.
+
+A warm restart that triggers none of these held S for at most 0.75 s.
 
 ## 4. Reproducing it in a browser
 
@@ -159,7 +189,9 @@ The code locations are at `umbraco/Umbraco-CMS` `v17/dev` @ `19d304a31e5` (17.10
 |---|---|---|
 | [`scenario-1-publish-with-descendants/`](scenario-1-publish-with-descendants/) | Route 1: "Publish with descendants" locks out every other editor | None: the extension only seeds data |
 | [`scenario-2-abandoned-transaction/`](scenario-2-abandoned-transaction/) | Route 2: a sleeping session holds the lock until it is killed | One package-style handler |
-| [`scenario-3-sort-children/`](scenario-3-sort-children/) | Route 4: "Sort children" of a large folder holds the **read** lock while the alias cache reloads | None: the extension only seeds data |
+| [`scenario-3-sort-children/`](scenario-3-sort-children/) | Route 4: "Sort children" of a large folder holds the **read** lock while the alias cache reloads; with `INSTANCES=2`, the other server's reload blocks saves | None: the extension only seeds data |
+| [`scenario-4-document-type-save/`](scenario-4-document-type-save/) | Section 3.7: saving a document type used by 12,000 pages holds the **write** lock; `DEFERRED=1` is the shipped mitigation | None: the extension only seeds data |
+| [`scenario-5-start-up/`](scenario-5-start-up/) | Section 3.7: a server redeployed with a changed URL segment provider list rebuilds every URL at start-up under the **read** lock, blocking an editor on the other server | One inert URL segment provider, standing in for a package (it never supplies a segment) |
 
 Each directory has a `docker-compose.yml` (SQL Server 2022, the site, and a Playwright runner on an internal network) and a `run.sh`:
 - `./run.sh` reproduces the issue;
@@ -202,9 +234,36 @@ Set-up: a folder, "WriteLockLookKit News", with 3,000 published child pages of 3
 3. B's 10th save arrives as the alias reload starts. → **HTTP 500 after 5.3 s**, with **`Failed to acquire write lock for id: -333.`** in the site log. The diagnostics, sampled about once a second, show A's session holding **S on -333** for about 8 s, mostly `sleeping`, with single-page reads of `umbracoPropertyData` and `umbracoDocument` as its last statements, and B's session waiting for X behind it.
 4. B's next saves, and the one after the sort, return **HTTP 200**.
 
+**With two servers** (`INSTANCES=2`): after A's sort request had returned on site 1, 2 of B's 17 saves on site 1 failed with -333. The DMVs show the session holding S on -333 belonged to **site 2**, which nobody was using; it was reloading the alias cache after processing the sort's cache instruction.
+
+### Scenario 4: no custom code at runtime (section 3.7)
+
+Set-up: 12,000 published pages of one 8-property document type, in sections of 100, and 200 pages of a second type.
+
+1. Editor A opens the document type's **Settings**, turns on **Allow vary by culture**, and saves.
+2. Editor B saves a page of the **second** type at the same moment. → **HTTP 500 after 5.9 s**, `Failed to acquire write lock for id: -333.` The DMVs show A's session holding **X on -333** for 7.8 s.
+3. With `ContentTypeRebuildMode = Deferred`, the same edit held X for 0.4 s, and all 20 of B's saves succeeded.
+
+A's own request took about 4 minutes (3.5 with `Deferred`), nearly all of it after the commit, in short transactions that block no one.
+
+### Scenario 5: one inert URL segment provider (section 3.7)
+
+Set-up: 20,000 published pages; two servers on one database.
+
+1. Editor B saves a page on **site 2** about every half second.
+2. Site 1 is redeployed with one more URL segment provider. At start-up it logs `Rebuilding all document URLs.` and holds **S on -333** for 6.2–6.7 s.
+3. One of B's saves on site 2 fails with -333 in each run (1 of 281, 1 of 282). The DMVs name site 1's session as the blocker.
+4. Control: the same redeployment with no provider change. There was no rebuild, and all 285 saves succeeded.
+
+The same scenario's `join` and `cold` modes show the Examine rebuild (2.4–2.8 s per page here, no failure), and the effect of a smaller `BatchSize`.
+
+### Readers
+
+Scenarios 1, 3 and 4 also run a third back-office session (reader C), which reads the content tree and an uncached page once a second, and anonymous Delivery API requests every 250 ms. During every hold, back-office reads stalled for up to the length of the hold (4.5–11 s). Public reads did not, because they take no content lock.
+
 ### Control
 
-The same image and runner with the handler off and no publish or sort running: every save returns HTTP 200, and nothing holds -333.
+The same image and runner with the handler off and no publish, sort or document type save running: every save returns HTTP 200, and nothing holds -333.
 
 ## 5. How the investigation was run
 
@@ -306,6 +365,9 @@ Below the threshold, no save failed (0 of 54). Above it, every run produced fail
 | 3 | Take `WriteLock(ContentTree)` first on the outer scope in `UnpublishAsync` and `PerformPublishBranchAsync`, as `30a57dd5f55` did for `PublishAsync` | 20/20 deadlocks → 0/10 |
 | 3 | The same in `ContentEditingServiceBase` (trash, delete, move, copy), with the tree lock of each content kind (-333 documents, -334 media, -335 members) | 10/10 deadlocks → 0/10; readers 16–18 ms |
 | 4 | `UpdateAliasCacheWithDescendantsAsync`: load the branch in bulk (or in pages, each in its own short transaction) instead of one `GetById` per page in one transaction | read-lock hold 5.8–6.0 s → 0.70 s at 2,000 pages; identical cache |
+| 3.7 | Make `ContentTypeRebuildMode = Deferred` the default (configuration available today) | write-lock hold 7.8 s → 0.4 s at 12,000 pages; 0/20 failures |
+| 3.7 | Rebuild URLs at start-up in pages, each in its own short transaction, outside `InitAsync`'s outer scope | not measured |
+| 3.7 | Lower `Umbraco:CMS:Indexing:BatchSize` (for example 2,500), or read index pages without the content lock | longest hold 2.6–18 s → about 1 s; 0/54 failures |
 | 1 | Publish branches in bounded batches, each in its own transaction, and raise the branch notifications once at the end | longest hold 9.6–45 s → 0.23–0.36 s |
 | all | Log the lock **holder** (session, scope or operation) when a lock times out, and revisit the 60 s / 5 s read/write timeout asymmetry | not measured |
 

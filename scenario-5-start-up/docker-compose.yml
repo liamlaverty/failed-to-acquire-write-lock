@@ -1,0 +1,78 @@
+# Scenario 5: a server's start-up or catch-up work holds the content read lock while editors save (no custom code
+# runs while they save; the "deploy" mode adds one inert URL segment provider, as a package would).
+# Use ./run.sh (it sets the demo-only passwords, starts the services and drives the runner).
+# All services share an internal network: nothing here needs, or has, a route to the internet at run time.
+name: writelocklookkit-scenario-5
+
+x-site-env: &site-env
+  ConnectionStrings__umbracoDbDSN: "Server=sql,1433;Database=WriteLockLookKitDemo;User Id=sa;Password=${SA_PASSWORD};TrustServerCertificate=True;Encrypt=False"
+  ConnectionStrings__umbracoDbDSN_ProviderName: Microsoft.Data.SqlClient
+  Umbraco__CMS__Unattended__InstallUnattended: "true"
+  Umbraco__CMS__Unattended__UnattendedUserName: Editor A
+  Umbraco__CMS__Unattended__UnattendedUserEmail: ${ADMIN_EMAIL}
+  Umbraco__CMS__Unattended__UnattendedUserPassword: ${ADMIN_PASSWORD}
+  Umbraco__CMS__Global__UseHttps: "false"
+  # Documents read per locked page when Examine rebuilds an index (Umbraco's default is 10000).
+  Umbraco__CMS__Indexing__BatchSize: ${INDEX_BATCH_SIZE:-10000}
+
+services:
+  sql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64          # runs under emulation on Apple-silicon Macs
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${SA_PASSWORD:?run ./run.sh, which sets the demo-only passwords}
+    networks: [demo]
+
+  site:
+    build: ./site
+    image: writelocklookkit-site-scenario-5:17.8.3
+    hostname: site1
+    depends_on: [sql]
+    environment:
+      <<: *site-env
+      WriteLockLookKit__DemoSeedPages: ${SEED_PAGES:-20000}
+      WriteLockLookKit__DemoProperties: ${DEMO_PROPERTIES:-8}
+      WriteLockLookKit__EditorBEmail: ${EDITOR_B_EMAIL}
+      WriteLockLookKit__EditorBPassword: ${EDITOR_B_PASSWORD}
+      # "on" only for the deploy mode's new deployment of site 1.
+      WriteLockLookKit__DemoUrlSegmentProvider: ${SITE1_URL_PROVIDER:-off}
+    volumes:
+      - site1-data:/home/site/app/umbraco/Data
+    networks: [demo]
+
+  site2:
+    image: writelocklookkit-site-scenario-5:17.8.3
+    hostname: site2
+    profiles: [lb]
+    depends_on: [sql]
+    environment:
+      <<: *site-env
+    volumes:
+      - site2-data:/home/site/app/umbraco/Data
+    networks: [demo]
+
+  runner:
+    build: ./runner
+    image: writelocklookkit-runner-scenario-5:1.64.1
+    profiles: [runner]             # started only by run.sh
+    environment:
+      SITE_URL: ${RUNNER_SITE:-http://site:8080}
+      EDITOR_B_EMAIL: ${EDITOR_B_EMAIL}
+      EDITOR_B_PASSWORD: ${EDITOR_B_PASSWORD}
+      DURATION_S: ${DURATION_S:-240}
+      OUT: /out
+    volumes:
+      - ${RESULTS_DIR:-./results/latest}:/out
+    ipc: host                      # recommended for Chromium in containers
+    command: ["node", "demo.js"]
+    networks: [demo]
+
+volumes:
+  site1-data:
+  site2-data:
+
+networks:
+  demo:
+    internal: true
