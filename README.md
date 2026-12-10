@@ -47,7 +47,7 @@ I've run it all on beefy laptop running MacOS. Unfortunately this means everythi
     - plugin/extension code
 1. Onboarding, and code history: I pulled down all historic code changes which touch on scopes and transactions up to v17. Also produced a set of onboarding documents with Claude for Umbraco, which focus specifically on transactions and locking features.
 1. Setup a testing harness: Each experiment runs in its own docker container with:
-    - a copy of the repository at v17.8.3
+    - a copy of the repository at v17/dev (17.10.0-rc)
     - its own SQL Server 2022 instance
     - no internet access (except a proxy to the anthropic API)
     - limited tool capabilities (read/write code, run builds, test code, execute playwright)
@@ -103,7 +103,7 @@ Using Umbraco's default load balancing setup, when a branch refresh happens on o
 
 **Top-of-tree `Publish With Descendants` events are especially impacted**
 
-Because of the way Umbraco works at the moment, if you `Save and Publish with Descendants` on the Home node of the Content Tree, Umbraco loads every descendant page in its branch (see below), and performs work on it (stuff like checking the url path of descendants is still unique after the save). While it's performing this work, the `Publish` event is keeping a lock in a single transaction. When other users (or scheduled/automated processes) attempt to save, they're reasonably likely to hit this exception. 
+Because of the way Umbraco works at the moment, if you `Save and Publish with Descendants` on the Home node of the Content Tree, Umbraco loads every descendant page in its branch (see below), and performs work on it. While it's performing this work, the `Publish` event is keeping a lock in a single transaction. When other users (or scheduled/automated processes) attempt to save, they're reasonably likely to hit this exception. 
 
 Other users who are navigating around the site don't hit the error, but they do get a stalling content tree until the lock is released. This is obviously a super frustrating user experience. I think lots of Umbraco users & admins will recognise this lack of responsiveness, but have never been able to put a cause to it.
 
@@ -127,7 +127,7 @@ A possible fix is to reduce the number of content items batched on a write-type 
 
 **Trash, move, copy and unpublish can deadlock each other.**
 
-These actions all operate under a `read lock`, then they upgrade to a `write lock` in the same transaction. So, if two editors are each performing any combination of these processes, and one of these items isn't in Umbraco's cache, each waits for the other creating a deadlock. SQL Server then kills one with a deadlock error (`1205`), and sometimes a third user's save fails with a `-333`. HQ have already fixed this for `publish` events in `30a57dd5f55`, but it still exists for the other actions.
+These actions all operate under a `read lock`, then they upgrade to a `write lock` in the same transaction. So, if two editors are each performing any combination of these processes, and both of these items aren't in Umbraco's cache, each waits for the other creating a deadlock. SQL Server then kills one with a deadlock error (`1205`), and sometimes a third user's save fails with a `-333`. HQ have already fixed this for `publish` events in `30a57dd5f55`, but it still exists for the other actions.
 
 See `CLAUDE-PROPOSED-FIX-2.md` for more details on this one.
 
@@ -301,7 +301,6 @@ See the following Claude-generated proposed fixes:
 - [`./CLAUDE-PROPOSED-FIX-5.md`](./CLAUDE-PROPOSED-FIX-5.md): rebuild document URLs at start-up in pages
 - [`./CLAUDE-PROPOSED-FIX-6.md`](./CLAUDE-PROPOSED-FIX-6.md): smaller locked pages when Examine rebuilds an index
 - [`./CLAUDE-PROPOSED-FIX-8.md`](./CLAUDE-PROPOSED-FIX-8.md): name the lock holder when a lock times out
-
 
 
 ## Prior Art
