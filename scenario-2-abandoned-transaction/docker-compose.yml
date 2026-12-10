@@ -1,0 +1,53 @@
+# Scenario 2: an abandoned transaction after out-of-order scope disposal.
+# Use ./run.sh (it creates .env with random passwords, starts the services and drives the runner).
+# All three services share an internal network: nothing here needs, or has, a route to the internet at run time.
+name: writelocklookkit-scenario-2
+
+services:
+  sql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64          # runs under emulation on Apple-silicon Macs
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${SA_PASSWORD:?run ./run.sh, which sets the demo-only passwords}
+    networks: [demo]
+
+  site:
+    build: ./site
+    image: writelocklookkit-site-scenario-2:17.8.3
+    depends_on: [sql]
+    environment:
+      ConnectionStrings__umbracoDbDSN: "Server=sql,1433;Database=WriteLockLookKitDemo;User Id=sa;Password=${SA_PASSWORD};TrustServerCertificate=True;Encrypt=False"
+      ConnectionStrings__umbracoDbDSN_ProviderName: Microsoft.Data.SqlClient
+      Umbraco__CMS__Unattended__InstallUnattended: "true"
+      Umbraco__CMS__Unattended__UnattendedUserName: Editor A
+      Umbraco__CMS__Unattended__UnattendedUserEmail: ${ADMIN_EMAIL}
+      Umbraco__CMS__Unattended__UnattendedUserPassword: ${ADMIN_PASSWORD}
+      Umbraco__CMS__Global__UseHttps: "false"
+      WriteLockLookKit__DemoSeedPages: ${SEED_PAGES:-100}
+      WriteLockLookKit__EditorBEmail: ${EDITOR_B_EMAIL}
+      WriteLockLookKit__EditorBPassword: ${EDITOR_B_PASSWORD}
+      WriteLockLookKit__ForkHandler: ${FORK_HANDLER:-on}
+    networks: [demo]
+
+  runner:
+    build: ./runner
+    image: writelocklookkit-runner-scenario-2:1.64.1
+    profiles: [runner]             # started only by run.sh
+    environment:
+      SITE_URL: http://site:8080
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      EDITOR_B_EMAIL: ${EDITOR_B_EMAIL}
+      EDITOR_B_PASSWORD: ${EDITOR_B_PASSWORD}
+      OUT: /out
+    volumes:
+      - ${RESULTS_DIR:-./results/latest}:/out
+    ipc: host                      # recommended for Chromium in containers
+    command: ["node", "demo.js"]
+    networks: [demo]
+
+networks:
+  demo:
+    internal: true
